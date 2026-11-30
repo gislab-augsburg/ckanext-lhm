@@ -4,7 +4,7 @@ from openpyxl import Workbook
 from openpyxl import load_workbook
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.reader.excel import warnings
-from openpyxl.styles import PatternFill
+from openpyxl.styles import PatternFill, Side
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.utils import get_column_letter
 from copy import copy
@@ -23,13 +23,15 @@ try:
                                 embedded_field_rows, table_columns,
                                 schema_status)
     from .choice_mapping import ChoiceMap
-    from .schema_extras import SchemaExtras, apply_to_form
+    from .schema_extras import (SchemaExtras, apply_to_form, derived_excel,
+                                RED_FONT)
 except ImportError:
     from field_mapping import (MasterConfig, TABLES, bind_field_name,
                                embedded_field_rows, table_columns,
                                schema_status)
     from choice_mapping import ChoiceMap
-    from schema_extras import SchemaExtras, apply_to_form
+    from schema_extras import (SchemaExtras, apply_to_form, derived_excel,
+                               RED_FONT)
 
 
 # Define values #################################################
@@ -305,6 +307,192 @@ def adjust_validations_after_delete(ws, deleted_rows):
     ws.data_validations.dataValidation = kept
 
 
+def placement_overrides(master, schema):
+    """Resolve placements by Name, or Feld for a row without Name."""
+    if 'Schema_Extras' not in master.workbook:
+        return {}
+    sheet = master.workbook['Schema_Extras']
+    columns = {str(cell.value).strip(): cell.column - 1 for cell in sheet[1]
+               if cell.value is not None}
+    if 'Platzierung' not in columns:
+        return {}
+    result = {}
+    name_column = master.headers['Name']
+    schema_column = master.headers[schema]
+
+    def label_key(value):
+        return re.sub(r'\s+', ' ', str(value or '').replace('_', ' ')
+                      .replace('*', ' ')).strip().casefold()
+
+    for row_number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), 2):
+        if (row[columns['Schema']] != schema
+                or row[columns['Blatt']] != 'Metadaten'):
+            continue
+        raw = row[columns['Platzierung']]
+        if raw in (None, ''):
+            continue
+        placement = str(raw).strip().casefold()
+        if placement not in ('editor', 'editor light', 'editor dark', 'manager'):
+            raise ValueError(f'Schema_Extras row {row_number}: '
+                             'Platzierung must be Editor light, Editor dark, '
+                             'Editor or Manager')
+        name = row[columns['Name']]
+        if name is not None and str(name).strip():
+            spec = master.fields(schema).get(str(name).strip())
+            if spec is None:
+                raise ValueError(f'Schema_Extras row {row_number}: '
+                                 f'unknown Name {name!r} for {schema}')
+            source_row = spec.source_row
+        else:
+            if 'Feld' not in columns or row[columns['Feld']] in (None, ''):
+                raise ValueError(f'Schema_Extras row {row_number}: '
+                                 'Platzierung without Name needs Feld')
+            label = row[columns['Feld']]
+            matches = [source for source in range(first_line_md, first_line_dv)
+                       if master.ws.cell(source, name_column).value in (None, '')
+                       and schema_status(master.ws[source], schema_column, schema) != '-'
+                       and label_key(master.ws.cell(source, 1).value) == label_key(label)]
+            if len(matches) != 1:
+                raise ValueError(f'Schema_Extras row {row_number}: Feld {label!r} '
+                                 f'must identify exactly one nameless field in {schema}; '
+                                 f'found {len(matches)}')
+            source_row = matches[0]
+        if source_row in result:
+            raise ValueError(f'Schema_Extras row {row_number}: '
+                             'duplicate Platzierung for one field')
+        result[source_row] = placement
+    return result
+
+
+def place_metadata_rows(ws, master, schema, deleted_rows):
+    """Group metadata into Editor and Manager; return original-to-form rows."""
+    deleted = sorted(set(deleted_rows))
+    sources = [row for row in range(first_line_md, first_line_dv)
+               if row not in deleted]
+    current = {source: source - bisect_left(deleted, source)
+               for source in sources}
+    overrides = placement_overrides(master, schema)
+    if not overrides:
+        return current
+
+    def native_editor(source):
+        return bool(master.ws.cell(source, 1).font.bold)
+
+    def is_editor(source):
+        placement = overrides.get(source)
+        return placement.startswith('editor') if placement else native_editor(source)
+
+    # Take the two blue fills from existing Editor rows in the master. Their
+    # labels can change without changing the meaning of a placement rule.
+    def shade_sample(shade):
+        for source in range(first_line_md, first_line_dv):
+            cell = master.ws.cell(source, 1)
+            if not native_editor(source) or cell.fill.patternType != 'solid':
+                continue
+            color = cell.fill.fgColor
+            if (shade == 'editor light' and color.type == 'rgb'
+                    or shade == 'editor dark' and color.type == 'theme'
+                    and color.theme == 4):
+                return source
+        raise ValueError(f'No {shade} style row found in Metadaten')
+
+    shade_sources = {source: shade_sample(placement)
+                     for source, placement in overrides.items()
+                     if placement in ('editor light', 'editor dark')}
+
+    def apply_shades(positions):
+        for source, sample in shade_sources.items():
+            width = len(value_columns_for_format(
+                master.ws.cell(source, master.headers['Format']).value))
+            for column in range(1, width + 2):
+                reference = master.ws.cell(sample, 1 if column == 1 else 2)
+                ws.cell(positions[source], column).fill = copy(reference.fill)
+
+    if not any(is_editor(source) != native_editor(source) for source in sources):
+        apply_shades(current)
+        return current
+
+    editor = [source for source in sources if is_editor(source)]
+    manager = [source for source in sources if not is_editor(source)]
+    ordered = editor + manager
+    final = {source: first_line_md + index
+             for index, source in enumerate(ordered)}
+    old_to_new = {current[source]: final[source] for source in sources}
+
+    last = first_line_md + len(sources) - 1
+    for merged in ws.merged_cells.ranges:
+        if merged.min_row <= last and merged.max_row >= first_line_md:
+            raise ValueError('Merged metadata cells cannot be reordered')
+    for group in ws.conditional_formatting:
+        if any(area.min_row <= last and area.max_row >= first_line_md
+               for area in group.sqref.ranges):
+            raise ValueError('Existing metadata conditional formatting '
+                             'cannot be reordered')
+
+    # Move complete cells, including their values, formats and comments.
+    # openpyxl.move_range does not update validation targets.
+    cells = [(position, cell) for position, cell in list(ws._cells.items())
+             if position[0] in old_to_new]
+    for position, _ in cells:
+        del ws._cells[position]
+    for (row, column), cell in cells:
+        cell.row = old_to_new[row]
+        ws._cells[(cell.row, column)] = cell
+
+    for validation in ws.data_validations.dataValidation:
+        ranges = []
+        for area in validation.sqref.ranges:
+            for row in range(area.min_row, area.max_row + 1):
+                ranges.append(str(CellRange(
+                    min_col=area.min_col, max_col=area.max_col,
+                    min_row=old_to_new.get(row, row),
+                    max_row=old_to_new.get(row, row),
+                )))
+        validation.sqref = ' '.join(ranges)
+
+    # Only rows that cross the block boundary receive the other block's style.
+    editor_sample = next((source for source in reversed(editor)
+                          if native_editor(source)), None)
+    manager_sample = next((source for source in manager
+                           if not native_editor(source)), None)
+    if (editor and editor_sample is None) or (manager and manager_sample is None):
+        raise ValueError('Both blocks need a native style row in Metadaten')
+    for source in sources:
+        if is_editor(source) == native_editor(source):
+            continue
+        sample = editor_sample if is_editor(source) else manager_sample
+        width = len(value_columns_for_format(
+            master.ws.cell(source, master.headers['Format']).value))
+        for column in range(1, width + 2):
+            cell = ws.cell(final[source], column)
+            reference = master.ws.cell(sample, 1 if column == 1 else 2)
+            cell.font = copy(reference.font)
+            cell.fill = copy(reference.fill)
+            cell.border = copy(reference.border)
+            cell.alignment = copy(reference.alignment)
+
+    apply_shades(final)
+
+    # The bottom rule belongs to the actual final Editor row, even when that
+    # row came from the Manager block.
+    for source in editor:
+        label = ws.cell(final[source], 1)
+        border = copy(label.border)
+        border.right = Side(style='thin', color='FF000000')
+        border.bottom = (Side(style='thin', color='FF000000')
+                         if source == editor[-1] else Side())
+        label.border = border
+    if editor:
+        width = len(value_columns_for_format(
+            master.ws.cell(editor[-1], master.headers['Format']).value))
+        for column in range(2, width + 2):
+            cell = ws.cell(final[editor[-1]], column)
+            border = copy(cell.border)
+            border.bottom = Side(style='thin', color='FF000000')
+            cell.border = border
+    return final
+
+
 def value_columns_for_format(format_value):
     """Return editable column numbers for a metadata field (B is column 2)."""
     format_value = str(format_value or '').strip().lower()
@@ -399,7 +587,7 @@ def finalize_form_workbook(book, password):
 
 
 def protect_and_mark_invalid_values(ws, editable_fields, deleted_rows,
-                                    required_fields, password):
+                                    required_fields, password, row_positions=None):
     """Protect Metadaten and overlay invalid cells with a temporary red fill."""
     deleted = sorted(set(deleted_rows))
 
@@ -409,7 +597,8 @@ def protect_and_mark_invalid_values(ws, editable_fields, deleted_rows,
             set_locked(cell, True)
 
     for source_row, columns in editable_fields.items():
-        target_row = source_row - bisect_left(deleted, source_row)
+        target_row = (row_positions[source_row] if row_positions is not None
+                      else source_row - bisect_left(deleted, source_row))
         is_multi = len(columns) > 1
         if is_multi and source_row in required_fields:
             first = ws.cell(target_row, columns.start).coordinate
@@ -570,6 +759,76 @@ def mark_table_headers(ws, master, schema):
   
 # Create templates and empty forms from master config excel
 
+def add_extra_correction_dropdowns(book, master, schema, rows):
+    """Offer each fixed/derived value in a grey, editable value cell."""
+    metadata = book['Metadaten']
+    lists = book['Wertelisten']
+    next_column = lists.max_column + 1
+
+    for extra in SchemaExtras(master).for_schema(schema):
+        if not (extra.derivation or extra.fixed):
+            continue
+
+        address = f'B{rows[extra.name]}'
+        cell = metadata[address]
+        column = get_column_letter(next_column)
+        lists.cell(1, next_column, f'_Sollwert_{schema}_{extra.name}')
+        choice = lists.cell(2, next_column)
+
+        if extra.derivation:
+            source_name = extra.derivation['source']['Name']
+            source_address = f'B{rows[source_name]}'
+            qualified_source = f"'Metadaten'!$B${rows[source_name]}"
+            expression = derived_excel(extra.derivation, rows)
+            expression = re.sub(
+                rf'(?<![A-Za-z0-9_]){re.escape(source_address)}(?![0-9])',
+                qualified_source, expression,
+            )
+            choice.value = '=' + expression
+        else:
+            if extra.fixed_value in (None, ''):
+                # A formula returning an empty string is a one-cell list source.
+                choice.value = '=""'
+            else:
+                choice.value = extra.fixed_value
+            if isinstance(extra.fixed_value, str) and extra.fixed_value.startswith('='):
+                choice.data_type = 's'
+
+        # The grey fill remains; the dropdown requires an unlocked value cell.
+        set_locked(cell, False)
+
+        validation = next((dv for dv in metadata.data_validations.dataValidation
+                           if address in dv), None)
+        if validation is None:
+            validation = DataValidation(type='list')
+            validation.add(address)
+            metadata.add_data_validation(validation)
+        else:
+            validation = isolate_validation_cell(metadata, validation, address)
+        validation.type = 'list'
+        validation.operator = None
+        validation.formula1 = f'=Wertelisten!${column}$2:${column}$2'
+        validation.formula2 = None
+        validation.allow_blank = not master.fields(schema)[extra.name].required
+        validation.showDropDown = False
+        validation.showErrorMessage = True
+        validation.errorTitle = 'Ungültiger Eintrag'
+        validation.error = ('Dieses Feld muss leer bleiben.'
+                            if extra.fixed and extra.fixed_value in (None, '')
+                            else 'Bitte wählen Sie den vorgeschlagenen Sollwert aus.')
+
+        # EXACT also catches changed letter case, unlike Excel's <> operator.
+        metadata.conditional_formatting.add(address, FormulaRule(
+            formula=[f'IFERROR(NOT(EXACT({address},'
+                     f'INDIRECT("Wertelisten!${column}$2"))),TRUE)'],
+            fill=INVALID_FILL, font=RED_FONT,
+        ))
+        next_column += 1
+
+    if hasattr(book, 'calculation'):
+        book.calculation.fullCalcOnLoad = True
+
+
 def create_empty_forms(excel_template=template_master, sheet_password=None):
 
     if sheet_password is None:
@@ -698,9 +957,12 @@ def create_empty_forms(excel_template=template_master, sheet_password=None):
         for col_idx in sorted(del_cols, reverse=True):
             ws.delete_cols(col_idx)
 
+        source_to_row = place_metadata_rows(ws, master, type_, del_rows)
+
         # Protect Sheet and Save Excel
         protect_and_mark_invalid_values(ws, editable_fields, del_rows,
-                                        required_fields, sheet_password)
+                                        required_fields, sheet_password,
+                                        row_positions=source_to_row)
         for table_sheet, last_row in ((ws_1, 201), (ws_2, 1501), (ws_3, 201)):
             mark_table_headers(table_sheet, master, type_)
             add_table_validations(table_sheet, master, type_, last_row)
@@ -708,11 +970,12 @@ def create_empty_forms(excel_template=template_master, sheet_password=None):
         protect_and_mark_table(ws_2, master, type_, 1501, sheet_password)
         protect_and_mark_table(ws_3, master, type_, 201, sheet_password)
         target_rows = {
-            name: spec.source_row - bisect_left(sorted(del_rows), spec.source_row)
+            name: source_to_row[spec.source_row]
             for name, spec in master.fields(type_).items()
         }
         apply_to_form(wb, master, type_, target_rows,
                       isolate_validation_cell, set_locked)
+        add_extra_correction_dropdowns(wb, master, type_, target_rows)
         finalize_form_workbook(wb, sheet_password)
         save_excel_compatible(wb, EXCEL_TEMPLATES / f'form_{type_}.xlsx')
     master.workbook.close()
@@ -789,6 +1052,8 @@ def create_templates(excel_template=template_master):
 
         for col_idx in sorted(del_cols, reverse=True):
             ws.delete_cols(col_idx)
+
+        place_metadata_rows(ws, master, type_, del_rows)
         
         # Save Excel
         save_excel_compatible(wb, EXCEL_TEMPLATES / f'template_{type_}.xlsx')

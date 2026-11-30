@@ -105,6 +105,20 @@ class SchemaExtras:
                 raise ValueError(f"{context}: unknown schema")
             if tab != "Metadaten":
                 raise ValueError(f"{context}: only Metadaten rules are currently supported")
+            if name is None or str(name).strip() == "":
+                placement = value("Platzierung")
+                if placement in (None, "") or value("Feld") in (None, ""):
+                    raise ValueError(f"{context}: a placement without Name needs Feld")
+                if str(placement).strip().casefold() not in (
+                        "editor", "editor light", "editor dark", "manager"):
+                    raise ValueError(f"{context}: Platzierung must be Editor light, "
+                                     "Editor dark, Editor or Manager")
+                if any(item not in (None, "") for item in
+                       (title, text, fixed_value, deriv, valid, active,
+                        enabled, mismatch, required)):
+                    raise ValueError(f"{context}: Name is required for all rules "
+                                     "except Platzierung")
+                continue
             if name not in master.fields(schema):
                 raise ValueError(f"{context}: field is not in the schema")
             key = (schema, tab, name)

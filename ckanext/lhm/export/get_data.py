@@ -208,7 +208,7 @@ def _resource_tables(package, choices, resource_folder):
                 if field.get("id") == "_id":
                     continue
                 info = field.get("info") or {}
-                code = info.get("db_type") or field.get("type")
+                code = info.get("db_type")
                 try:
                     display = choices.to_display("dic_type", code)
                 except ValueError:

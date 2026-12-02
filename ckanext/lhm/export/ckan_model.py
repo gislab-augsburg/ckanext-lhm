@@ -125,8 +125,9 @@ def form_to_dataset(values, schema, version, master, choices, package_name):
             result[name] = value
 
     if TAGS in values:
-        result["tag_string"] = ", ".join(str(tag) for tag in
-                                           _as_list(values[TAGS]) if _nonempty(tag))
+        # package_create/package_update read "tags"; an empty list removes all tags.
+        result["tags"] = [{"name": str(tag)} for tag in _as_list(values[TAGS])
+                          if _nonempty(tag)]
 
     group_codes = []
     for name in (MAIN, TOPICS, DEPARTMENT):

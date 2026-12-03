@@ -196,7 +196,7 @@ def _catalog_records(data, resource):
     return result
 
 
-def _resource_tables(package, choices, resource_folder):
+def _resource_tables(package, choices, resource_folder, download_uploads=True):
     tables = {name: [] for name in TABLES}
     # A previous export may contain uploads that no longer exist in CKAN.
     if resource_folder.is_dir():
@@ -233,7 +233,8 @@ def _resource_tables(package, choices, resource_folder):
                 "dd_name": name, "dd_beschr": resource.get("description"),
                 "dd_format": fmt, "dd_url": resource.get("url"),
             })
-            if resource.get("url_type") == "upload" and resource.get("url"):
+            if (download_uploads and resource.get("url_type") == "upload"
+                    and resource.get("url")):
                 resource_folder.mkdir(parents=True, exist_ok=True)
                 filename = resource["url"].rsplit("/", 1)[-1]
                 settings = config()
@@ -285,7 +286,8 @@ def packages_to_files(packages, limit, wdir, excel_template=None, backend="exter
             package["organization"] = organization_cache[owner_id]
         choices = ChoiceMap(MASTER, schema)
         values = dataset_to_form(package, schema, master, choices)
-        tables = _resource_tables(package, choices, output / "excel" / name)
+        tables = _resource_tables(package, choices, output / "excel" / name,
+                                  download_uploads=backend == "external")
         with (output / "json" / f"{name}.json").open("w", encoding="utf-8") as handle:
             json.dump(package, handle, ensure_ascii=False, indent=2)
         write_form(EXCEL_TEMPLATES / f"form_{schema}.xlsx",

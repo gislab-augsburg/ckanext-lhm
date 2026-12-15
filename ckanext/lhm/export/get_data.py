@@ -31,7 +31,7 @@ TRANSIENT_STATUS = (502, 503, 504)
 
 def config():
     if _BACKEND == "internal":
-        return {"base_url": "http://localhost:5000", "api_key_harvester": ""}
+        return {"base_url": "http://localhost:5000", "api_key_harvester": "", "datastore_wait_attempts": 3}
     if len(sys.argv) < 2:
         raise ValueError("Path to harvester configuration is missing")
     with open(sys.argv[1], encoding="utf-8") as handle:

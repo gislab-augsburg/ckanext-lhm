@@ -527,6 +527,8 @@ resource_fields:
     label: ArcGIS Feature Service
   - value: arcgis_rest_img
     label: ArcGIS Map Service
+  - value: arcgis_rest_imageservice
+    label: ArcGIS Image Service
   - value: URL
     label: URL
   - value: Link
